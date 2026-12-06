@@ -41,7 +41,19 @@
 #define FLT_PROP_AUTO_SLOW_FPS "ndi_filter_auto_slow_fps"
 #define FLT_PROP_BROWSER_CLASS "ndi_filter_browser_class" // 0 = still, 1 = slideshow rate, 2 = moving
 #define FLT_PROP_SEND_AUDIO "ndi_filter_send_audio"
-#define FPS_LIMIT_AUTO (-1) // value of FLT_PROP_FPS_LIMIT meaning "auto"
+#define FPS_LIMIT_AUTO (-1)   // value of FLT_PROP_FPS_LIMIT meaning "auto by source kind"
+#define FPS_LIMIT_DETECT (-2) // value of FLT_PROP_FPS_LIMIT meaning "auto by detecting changes"
+
+// Change detection: a small thumbnail of the scene is drawn THUMB_HZ times a
+// second and compared with the previous one. While nothing has changed for
+// DETECT_QUIET_NS the output runs at the still rate; any change puts it back to
+// full rate at once.
+#define THUMB_W 64
+#define THUMB_H 36
+#define THUMB_HZ 10
+#define DETECT_QUIET_NS 2000000000ULL
+#define DETECT_PIXEL_DELTA 10 // per-channel difference that counts as a change
+#define DETECT_MIN_PIXELS 8   // changed pixels (of 2304) needed to count as motion
 
 // Asynchronous GPU readback
 // -------------------------
@@ -126,11 +138,23 @@ typedef struct {
 	uint32_t fps_limit; // configured limit (0 = match OBS); ignored when fps_auto
 	uint64_t next_frame_ns;
 	bool fps_auto;           // choose the rate from what is visible in the scene
+	bool fps_detect;         // choose the rate by detecting changes in the picture
 	uint32_t auto_still_fps; // rate used by auto mode when only still sources are visible
 	uint32_t auto_slow_fps;  // rate used by auto mode when the fastest visible source is a slideshow
 	int browser_class;       // how Auto treats browser sources: 0 still, 1 slideshow rate, 2 moving
 	uint32_t effective_fps;  // the limit actually in force this frame (0 = match OBS)
 	uint64_t last_motion_check_ns;
+
+	// Change detection state (graphics thread only)
+	gs_texrender_t *thumb;
+	gs_stagesurf_t *thumb_stage[2];
+	bool thumb_staged[2];
+	int thumb_idx;
+	bool thumb_pass; // true while drawing the thumbnail (video_render just passes through)
+	uint8_t thumb_prev[THUMB_W * THUMB_H * 4];
+	bool thumb_have_prev;
+	uint64_t last_thumb_ns;
+	uint64_t last_change_ns;
 
 	// Async readback ring
 	uint32_t readback_delay; // 0 = synchronous (stock behaviour)
@@ -310,6 +334,8 @@ obs_properties_t *ndi_filter_getproperties(void *priv)
 							       OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
 	obs_property_list_add_int(fps_property, obs_module_text("NDIPlugin.FilterProps.FpsLimit.MatchOBS"), 0);
 	obs_property_list_add_int(fps_property, obs_module_text("NDIPlugin.FilterProps.FpsLimit.Auto"), FPS_LIMIT_AUTO);
+	obs_property_list_add_int(fps_property, obs_module_text("NDIPlugin.FilterProps.FpsLimit.Detect"),
+				  FPS_LIMIT_DETECT);
 	const int fps_options[] = {60, 50, 30, 25, 15, 10, 5, 2, 1};
 	for (int fps : fps_options) {
 		char label[16];
@@ -651,13 +677,95 @@ static void ndi_filter_readback_async(ndi_filter_t *f, gs_texture_t *tex, uint64
 // parent has not been rendered yet this frame (so nothing on screen shows it)
 // and Keep scene active is on, render it into a scratch target; that runs the
 // filter chain, which brings us into ndi_filter_render_video for the capture.
+// Draw a tiny thumbnail of the parent and compare it with the previous one.
+// Runs on the graphics thread from the main render callback, THUMB_HZ a second.
+static void ndi_filter_sample_thumbnail(ndi_filter_t *f, obs_source_t *parent, uint64_t now)
+{
+	uint32_t width = obs_source_get_width(parent);
+	uint32_t height = obs_source_get_height(parent);
+	if (!width || !height)
+		return;
+
+	if (!f->thumb)
+		f->thumb = gs_texrender_create(TEXFORMAT, GS_ZS_NONE);
+	for (int i = 0; i < 2; i++)
+		if (!f->thumb_stage[i])
+			f->thumb_stage[i] = gs_stagesurface_create(THUMB_W, THUMB_H, TEXFORMAT);
+
+	// 1. Read back the thumbnail staged last time (its copy finished long ago).
+	const int old = f->thumb_idx ^ 1;
+	if (f->thumb_staged[old]) {
+		uint8_t *data = nullptr;
+		uint32_t linesize = 0;
+		if (gs_stagesurface_map(f->thumb_stage[old], &data, &linesize)) {
+			int changed = 0;
+			if (f->thumb_have_prev) {
+				for (int y = 0; y < THUMB_H && changed < DETECT_MIN_PIXELS; y++) {
+					const uint8_t *row = data + (size_t)y * linesize;
+					const uint8_t *prev = f->thumb_prev + (size_t)y * THUMB_W * 4;
+					for (int x = 0; x < THUMB_W; x++) {
+						const uint8_t *a = row + x * 4, *b = prev + x * 4;
+						if (abs((int)a[0] - b[0]) > DETECT_PIXEL_DELTA ||
+						    abs((int)a[1] - b[1]) > DETECT_PIXEL_DELTA ||
+						    abs((int)a[2] - b[2]) > DETECT_PIXEL_DELTA) {
+							if (++changed >= DETECT_MIN_PIXELS)
+								break;
+						}
+					}
+				}
+			}
+			for (int y = 0; y < THUMB_H; y++)
+				memcpy(f->thumb_prev + (size_t)y * THUMB_W * 4, data + (size_t)y * linesize,
+				       THUMB_W * 4);
+			f->thumb_have_prev = true;
+			if (changed >= DETECT_MIN_PIXELS)
+				f->last_change_ns = now;
+			gs_stagesurface_unmap(f->thumb_stage[old]);
+		}
+		f->thumb_staged[old] = false;
+	}
+
+	// 2. Draw a new thumbnail and queue its copy; it is read next time.
+	gs_texrender_reset(f->thumb);
+	if (!gs_texrender_begin(f->thumb, THUMB_W, THUMB_H))
+		return;
+	vec4 background;
+	vec4_zero(&background);
+	gs_clear(GS_CLEAR_COLOR, &background, 0.0f, 0);
+	gs_ortho(0.0f, (float)width, 0.0f, (float)height, -100.0f, 100.0f);
+	f->thumb_pass = true;
+	obs_source_video_render(parent); // filter chain -> our video_render passes through only
+	f->thumb_pass = false;
+	gs_texrender_end(f->thumb);
+	gs_stage_texture(f->thumb_stage[f->thumb_idx], gs_texrender_get_texture(f->thumb));
+	f->thumb_staged[f->thumb_idx] = true;
+	f->thumb_idx ^= 1;
+}
+
 static void ndi_filter_offscreen_render(void *data, uint32_t, uint32_t)
 {
 	auto f = (ndi_filter_t *)data;
-	if (f->rendered || !f->keep_active || !f->holding_active)
+	if (f->is_audioonly)
 		return;
 	obs_source_t *parent = obs_filter_get_parent(f->obs_source);
 	if (!parent || !obs_source_enabled(f->obs_source))
+		return;
+
+	if (f->fps_detect) {
+		const uint64_t now = os_gettime_ns();
+		if (now - f->last_thumb_ns >= 1000000000ULL / THUMB_HZ) {
+			f->last_thumb_ns = now;
+			ndi_filter_sample_thumbnail(f, parent, now);
+		}
+		// Decide the rate: full while something changed recently, still rate otherwise.
+		const uint32_t want = (now - f->last_change_ns < DETECT_QUIET_NS) ? 0 : f->auto_still_fps;
+		if (want != f->effective_fps) {
+			f->effective_fps = want;
+			f->next_frame_ns = 0;
+		}
+	}
+
+	if (f->rendered || !f->keep_active || !f->holding_active)
 		return;
 
 	// Respect the frame rate limit without touching its state: if the next
@@ -696,6 +804,11 @@ static void ndi_filter_offscreen_render(void *data, uint32_t, uint32_t)
 void ndi_filter_render_video(void *data, gs_effect_t *)
 {
 	auto f = (ndi_filter_t *)data;
+	if (f->thumb_pass) {
+		// Change detection is drawing a thumbnail of the parent: just draw it, no capture.
+		obs_source_skip_video_filter(f->obs_source);
+		return;
+	}
 	// Normal path: pass the image through to whatever is drawing the scene.
 	// Off-screen path: nothing is watching, so skip that draw.
 	if (!f->offscreen_pass)
@@ -965,6 +1078,8 @@ void ndi_filter_update(void *data, obs_data_t *settings)
 		long long fps = obs_data_get_int(settings, FLT_PROP_FPS_LIMIT);
 		long long delay = obs_data_get_int(settings, FLT_PROP_READBACK_DELAY);
 		f->fps_auto = (fps == FPS_LIMIT_AUTO);
+		f->fps_detect = (fps == FPS_LIMIT_DETECT);
+		f->last_change_ns = os_gettime_ns(); // start at full rate until proven still
 		if (fps < 0)
 			fps = 0;
 		long long still = obs_data_get_int(settings, FLT_PROP_AUTO_STILL_FPS);
@@ -979,7 +1094,7 @@ void ndi_filter_update(void *data, obs_data_t *settings)
 		if (delay > MAX_READBACK_DELAY)
 			delay = MAX_READBACK_DELAY;
 		f->fps_limit = (uint32_t)fps;
-		f->effective_fps = f->fps_auto ? f->auto_still_fps : f->fps_limit;
+		f->effective_fps = f->fps_auto ? f->auto_still_fps : f->fps_detect ? 0 : f->fps_limit;
 		f->next_frame_ns = 0;
 		// The ring is (re)built on the graphics thread in render_video when this changes.
 		f->readback_delay = (uint32_t)delay;
@@ -1075,6 +1190,12 @@ void ndi_filter_destroy(void *data)
 	gs_stagesurface_destroy(f->stagesurface);
 	gs_texrender_destroy(f->texrender);
 	gs_texrender_destroy(f->offscreen);
+	for (int i = 0; i < 2; i++) {
+		if (f->thumb_staged[i] && f->thumb_stage[i])
+			gs_stagesurface_unmap(f->thumb_stage[i]);
+		gs_stagesurface_destroy(f->thumb_stage[i]);
+	}
+	gs_texrender_destroy(f->thumb);
 	obs_leave_graphics();
 
 	if (f->audio_conv_buffer) {
