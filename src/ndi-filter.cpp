@@ -485,13 +485,12 @@ void ndi_filter_raw_video(void *data, video_data *frame)
 		video_frame.xres = f->known_width;
 		video_frame.yres = f->known_height;
 		video_frame.FourCC = NDIlib_FourCC_type_BGRA;
-		if (f->effective_fps > 0) {
-			video_frame.frame_rate_N = f->effective_fps;
-			video_frame.frame_rate_D = 1;
-		} else {
-			video_frame.frame_rate_N = f->ovi.fps_num;
-			video_frame.frame_rate_D = f->ovi.fps_den;
-		}
+		// Always advertise OBS's frame rate, whatever rate we are actually sending at.
+		// Receivers (BirdDog decoders in particular) re-sync when a stream's advertised
+		// rate changes, which shows as a blink; sending fewer frames than advertised does
+		// not trigger that, so a limited or auto rate just means fewer frames arrive.
+		video_frame.frame_rate_N = f->ovi.fps_num;
+		video_frame.frame_rate_D = f->ovi.fps_den;
 		video_frame.picture_aspect_ratio = 0; // square pixels
 		video_frame.frame_format_type = NDIlib_frame_format_type_progressive;
 #ifdef SYNC_DEBUG
