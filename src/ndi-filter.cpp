@@ -39,6 +39,7 @@
 #define FLT_PROP_KEEP_ACTIVE "ndi_filter_keep_active"
 #define FLT_PROP_AUTO_STILL_FPS "ndi_filter_auto_still_fps"
 #define FLT_PROP_AUTO_SLOW_FPS "ndi_filter_auto_slow_fps"
+#define FLT_PROP_BROWSER_CLASS "ndi_filter_browser_class" // 0 = still, 1 = slideshow rate, 2 = moving
 #define FLT_PROP_SEND_AUDIO "ndi_filter_send_audio"
 #define FPS_LIMIT_AUTO (-1) // value of FLT_PROP_FPS_LIMIT meaning "auto"
 
@@ -127,6 +128,7 @@ typedef struct {
 	bool fps_auto;           // choose the rate from what is visible in the scene
 	uint32_t auto_still_fps; // rate used by auto mode when only still sources are visible
 	uint32_t auto_slow_fps;  // rate used by auto mode when the fastest visible source is a slideshow
+	int browser_class;       // how Auto treats browser sources: 0 still, 1 slideshow rate, 2 moving
 	uint32_t effective_fps;  // the limit actually in force this frame (0 = match OBS)
 	uint64_t last_motion_check_ns;
 
@@ -340,6 +342,15 @@ obs_properties_t *ndi_filter_getproperties(void *priv)
 	obs_property_set_long_description(slow_property,
 					  obs_module_text("NDIPlugin.FilterProps.AutoSlowFps.Description"));
 
+	obs_property_t *browser_property = obs_properties_add_list(
+		props, FLT_PROP_BROWSER_CLASS, obs_module_text("NDIPlugin.FilterProps.BrowserClass"),
+		OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
+	obs_property_list_add_int(browser_property, obs_module_text("NDIPlugin.FilterProps.BrowserClass.Moving"), 2);
+	obs_property_list_add_int(browser_property, obs_module_text("NDIPlugin.FilterProps.BrowserClass.Slow"), 1);
+	obs_property_list_add_int(browser_property, obs_module_text("NDIPlugin.FilterProps.BrowserClass.Still"), 0);
+	obs_property_set_long_description(browser_property,
+					  obs_module_text("NDIPlugin.FilterProps.BrowserClass.Description"));
+
 	obs_property_t *delay_property = obs_properties_add_list(props, FLT_PROP_READBACK_DELAY,
 								 obs_module_text("NDIPlugin.FilterProps.ReadbackDelay"),
 								 OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
@@ -387,6 +398,7 @@ void ndi_filter_getdefaults(obs_data_t *defaults)
 	obs_data_set_default_int(defaults, FLT_PROP_FPS_LIMIT, 0);
 	obs_data_set_default_int(defaults, FLT_PROP_AUTO_STILL_FPS, 2);
 	obs_data_set_default_int(defaults, FLT_PROP_AUTO_SLOW_FPS, 10);
+	obs_data_set_default_int(defaults, FLT_PROP_BROWSER_CLASS, 1);
 	obs_data_set_default_int(defaults, FLT_PROP_READBACK_DELAY, 1);
 	obs_data_set_default_bool(defaults, FLT_PROP_KEEP_ACTIVE, true);
 	obs_data_set_default_bool(defaults, FLT_PROP_SEND_AUDIO, false);
@@ -959,6 +971,8 @@ void ndi_filter_update(void *data, obs_data_t *settings)
 		f->auto_still_fps = (still > 0 && still <= 60) ? (uint32_t)still : 2;
 		long long slow = obs_data_get_int(settings, FLT_PROP_AUTO_SLOW_FPS);
 		f->auto_slow_fps = (slow > 0 && slow <= 60) ? (uint32_t)slow : 10;
+		long long bc = obs_data_get_int(settings, FLT_PROP_BROWSER_CLASS);
+		f->browser_class = (bc >= 0 && bc <= 2) ? (int)bc : 1;
 		f->last_motion_check_ns = 0;
 		if (delay < 0)
 			delay = 0;
@@ -1290,11 +1304,22 @@ static void ndi_filter_audio_tick(void *data, size_t, struct audio_data *)
 
 enum motion_class { MOTION_STILL = 0, MOTION_SLOW = 1, MOTION_FAST = 2 };
 
-static motion_class source_motion_class(obs_source_t *src)
+static motion_class source_motion_class(const ndi_filter_t *f, obs_source_t *src)
 {
 	const char *id = obs_source_get_unversioned_id(src);
 	if (!id)
 		return MOTION_FAST;
+	if (strcmp(id, "browser_source") == 0) {
+		// A web page can be a static menu board or a video player; the filter's setting decides.
+		switch (f->browser_class) {
+		case 0:
+			return MOTION_STILL;
+		case 1:
+			return MOTION_SLOW;
+		default:
+			return MOTION_FAST;
+		}
+	}
 	static const char *const still_ids[] = {"image_source", "color_source", "text_gdiplus", "text_ft2_source",
 						"text_pango_source"};
 	for (const char *s : still_ids) {
@@ -1307,11 +1332,12 @@ static motion_class source_motion_class(obs_source_t *src)
 }
 
 struct motion_scan {
+	const ndi_filter_t *f;
 	motion_class level;
 	int depth;
 };
 
-static motion_class scene_motion_class(obs_source_t *container, int depth);
+static motion_class scene_motion_class(const ndi_filter_t *f, obs_source_t *container, int depth);
 
 static bool motion_scan_item(obs_scene_t *, obs_sceneitem_t *item, void *param)
 {
@@ -1323,15 +1349,15 @@ static bool motion_scan_item(obs_scene_t *, obs_sceneitem_t *item, void *param)
 		return true;
 	motion_class c;
 	if (obs_sceneitem_is_group(item) || obs_source_get_type(src) == OBS_SOURCE_TYPE_SCENE)
-		c = scene_motion_class(src, scan->depth + 1);
+		c = scene_motion_class(scan->f, src, scan->depth + 1);
 	else
-		c = source_motion_class(src);
+		c = source_motion_class(scan->f, src);
 	if (c > scan->level)
 		scan->level = c;
 	return scan->level < MOTION_FAST; // stop enumerating once nothing can raise it further
 }
 
-static motion_class scene_motion_class(obs_source_t *container, int depth)
+static motion_class scene_motion_class(const ndi_filter_t *f, obs_source_t *container, int depth)
 {
 	if (depth > 8)
 		return MOTION_FAST; // absurd nesting; play safe
@@ -1339,8 +1365,8 @@ static motion_class scene_motion_class(obs_source_t *container, int depth)
 	if (!scene)
 		scene = obs_group_from_source(container);
 	if (!scene)
-		return source_motion_class(container); // filter is on a plain source, not a scene
-	motion_scan scan = {MOTION_STILL, depth};
+		return source_motion_class(f, container); // filter is on a plain source, not a scene
+	motion_scan scan = {f, MOTION_STILL, depth};
 	obs_scene_enum_items(scene, motion_scan_item, &scan);
 	return scan.level;
 }
@@ -1358,7 +1384,7 @@ void ndi_filter_tick(void *data, float)
 			obs_source_t *parent = obs_filter_get_parent(f->obs_source);
 			uint32_t want = 0;
 			if (parent) {
-				switch (scene_motion_class(parent, 0)) {
+				switch (scene_motion_class(f, parent, 0)) {
 				case MOTION_STILL:
 					want = f->auto_still_fps;
 					break;
